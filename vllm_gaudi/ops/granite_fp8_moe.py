@@ -74,6 +74,12 @@ DENSE_WSUM = os.environ.get("VLLM_G4C_MOE_DENSE_WSUM", "stock")
 # logits come from apply_monolithic as dense_dep): the expert GEMMs wait for the router GEMM only and the top-k kernel
 # runs on the TPC beside them (router_first put router GEMM, top-k and the copy, about 20 us, before the experts).
 DENSE_ORDER = os.environ.get("VLLM_G4C_MOE_DENSE_ORDER", "")
+# H5 / H1b, VLLM_G4C_MOE_DENSE_FLAT=1 (changes the numerics): the routing weight multiplies the activation before
+# the cast to fp8 (zero for the experts a token is not routed to), and w3 is one flat GEMM [T, E*I] . [E*I, H] that
+# sums over the experts in the MME: no weighted sum and no [E, T, H] intermediate (18.9 MB at 32 rows, written by the
+# w3 GEMM and read by the weighted sum). The activation is transposed [E, T, I] -> [T, E, I] before the GEMM; the w3
+# weights [E, I, H] are already the flat [E*I, H].
+DENSE_FLAT = os.environ.get("VLLM_G4C_MOE_DENSE_FLAT", "0") == "1"
 # PT_HPU_GRANITE_MOE_ROUTE_T (POC layer) makes the top-k kernel write the expert ids in transposed order for the
 # op's router; the dense path reads them in order, so the two do not go together in the same batch sizes.
 _ROUTE_T = int(os.environ.get("PT_HPU_GRANITE_MOE_ROUTE_T", "0") or 0)
@@ -173,7 +179,7 @@ class StackedFp8MoE(torch.nn.Module):
                 top_k = 10
                 self.register_buffer("d_rows", torch.arange(DENSE_MAX_T, dtype=torch.int32).view(-1, 1).expand(
                     DENSE_MAX_T, top_k).contiguous().to(self.w12.device), persistent=False)
-                need = (["cop_moe_wsum"] if DENSE_WSUM == "stock" else []) + (
+                need = (["cop_moe_wsum"] if DENSE_WSUM == "stock" and not DENSE_FLAT else []) + (
                     ["cop_copy_dep"] if DENSE_ORDER == "router_first" else []) + (
                     ["cop_copy_dep_bf"] if DENSE_ORDER == "gate_first" else [])
                 if need:
@@ -200,6 +206,14 @@ class StackedFp8MoE(torch.nn.Module):
         y12 = torch.ops.hpu.fp8_gemm_v2(x, False, self.w12, False, None, dt, self.scale_input, self.d_w12, None, False)
         inter = y12.shape[-1] // 2
         act = torch.nn.functional.silu(y12[..., :inter]) * y12[..., inter:]
+        if DENSE_FLAT:
+            n = y12.shape[0]
+            wd = torch.zeros(T, n, dtype=dt, device=x.device).scatter(1, expert_routing_table, router_weights.to(dt))
+            a8 = torch.ops.hpu.cast_to_fp8_v2(act * wd.t().unsqueeze(-1), self.d_mid_inv, False, False,
+                                              torch.float8_e4m3fn)[0]
+            a8 = a8.transpose(0, 1).contiguous().view(T, n * inter)
+            return torch.ops.hpu.fp8_gemm_v2(a8, False, self.w3.view(n * inter, -1), False, None, dt, self.d_mid,
+                                             self.d_w3, None, False)
         a8 = torch.ops.hpu.cast_to_fp8_v2(act, self.d_mid_inv, False, False, torch.float8_e4m3fn)[0]
         y = torch.ops.hpu.fp8_gemm_v2(a8, False, self.w3, False, None, dt, self.d_mid, self.d_w3, None, False)
         k = expert_routing_table.shape[1]
@@ -291,7 +305,8 @@ def install(model: torch.nn.Module) -> int:
                        "; ".join(non_uniform[:3]))
     if DENSE:
         logger.info("Granite FP8 MoE: dense experts (VLLM_G4C_MOE_DENSE) for %d <= rows <= %d in %d of %d layers, "
-                    "weighted sum %s, order %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done, DENSE_WSUM, DENSE_ORDER or "-",
+                    "weighted sum %s, order %s%s", DENSE_MIN_T, DENSE_MAX_T, dense_on, done,
+                    "none (flat w3, VLLM_G4C_MOE_DENSE_FLAT)" if DENSE_FLAT else DENSE_WSUM, DENSE_ORDER or "-",
                     f", op kept: {dense_off}" if dense_off else "")
     if _TAIL_TABLE is not None:
         logger.info("Granite FP8 MoE: first unused chunk per layer from %s (layer:X): %s", _TAIL_TABLE_FILE,
