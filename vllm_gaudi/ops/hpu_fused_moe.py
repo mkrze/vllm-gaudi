@@ -30,6 +30,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 import vllm_gaudi.envs as gaudi_envs
 from vllm_gaudi.extension.logger import logger as init_logger
 from vllm_gaudi.extension.ops import VllmMixtureOfExpertsOp
+from vllm_gaudi.ops import g4_custom_ops
 from vllm_gaudi.extension.runtime import get_config
 from vllm_gaudi.kimi_k3_gate import current_config_is_kimi_k3
 from vllm_gaudi.ops.hpu_grouped_topk_router import enable_kimi_k3_grouped_topk
@@ -307,6 +308,21 @@ def _swigluoai_moe(
     return _unfused_swigluoai_moe(layer, x, topk_ids, topk_weights, alpha=alpha, beta=beta, limit=limit)
 
 
+# Granite 4.0-H POC: pick the top-k experts on the router logits and take the softmax of those k
+# logits, instead of softmax over all experts -> top-k -> renormalization. Mathematically the same
+# weights (softmax is monotonic and the renormalized top-k probabilities are the softmax of the top-k
+# logits), two TPC nodes less in the routing chain every MoE layer waits for.
+_MOE_TOPK_FIRST = os.environ.get("VLLM_GRANITE_MOE_TOPK_FIRST", "0") == "1"
+
+# Granite 4.0-H POC, stage 2 (VLLM_GRANITE_MOE_ROUTE_KERNEL=1): the routing of a decode batch (softmax,
+# top-k, renormalization: three kernels the MoE layer waits for with an idle MME) runs in one TPC kernel,
+# custom_op::moe_route_topk: top-k on the logits and softmax over the k selected ones, which is the same
+# function. Batches above _MOE_ROUTE_MAX_TOKENS tokens (prefill) keep the reference path: the kernel is
+# sequential per token and the bitonic top-k is faster there.
+_MOE_ROUTE_KERNEL = os.environ.get("VLLM_GRANITE_MOE_ROUTE_KERNEL", "0") == "1"
+_MOE_ROUTE_MAX_TOKENS = 64
+
+
 def model_has_quant_config() -> bool:
     """Whether the active model runs with a MoE quantization config.
 
@@ -514,7 +530,11 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         else:
             import torch.nn.functional as F
 
-            if self.model_type == "gpt_oss":
+            if (_MOE_ROUTE_KERNEL and router_logits.dim() == 2 and router_logits.shape[0] <= _MOE_ROUTE_MAX_TOKENS
+                    and router_logits.shape[1] <= 128 and router_logits.dtype == torch.bfloat16
+                    and layer.top_k <= 64 and g4_custom_ops.has("moe_route_topk")):
+                topk_weights, topk_ids = torch.ops.custom_op.moe_route_topk(router_logits, layer.top_k)
+            elif self.model_type == "gpt_oss" or _MOE_TOPK_FIRST:
                 topk_weights, topk_ids = torch.topk(router_logits, layer.top_k, dim=-1)
                 topk_weights = F.softmax(topk_weights, dim=-1, dtype=torch.float32)
             else:
@@ -579,12 +599,17 @@ class HPUUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 limit=self.swiglu_limit,
             )
         else:
+            # Granite4 custom ops work (VLLM_G4C_MOE_DENSE_ORDER=gate_first): the dense experts take the router logits
+            # as a dependency, see granite_fp8_moe.py
+            dense_dep = ({"dense_dep": router_logits} if getattr(layer.moe_op, "dense_wants_logits", False)
+                         and router_logits.dim() == 2 and router_logits.dtype == torch.bfloat16 else {})
             output = layer.moe_op(
                 x,
                 topk_ids,
                 topk_weights,
                 permuted_weights=True,
                 activation=activation,
+                **dense_dep,
             )
         if layer.moe_config.dp_size > 1 or layer.moe_config.is_sequence_parallel:
             return output.view(*(output.size(0), *input_shape[1:]))

@@ -1016,6 +1016,7 @@ def maybe_set_mamba_kv_cache_groups_ids(model, kv_cache_config: KVCacheConfig):
                     mamba_mixer.cache_group_idx = torch.tensor(group_idx,
                                                                dtype=torch.long,
                                                                device=next(mamba_mixer.parameters()).device)
+                    mamba_mixer.cache_group_idx_int = group_idx  # host copy for code outside the graphs
             elif 'linear_attn' in layer_name:
                 layer_idx = int(layer_name.split('.')[-2])
                 layer = _get_decoder_layer_by_idx(model, layer_idx)
@@ -1878,6 +1879,23 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         self._dummy_num_blocks = 0
         self._num_attn_blocks = 0
 
+        # Dense Mamba decode state (VLLM_MAMBA_DENSE_STATE=1), see mamba_dense_state.py.
+        from vllm_gaudi.ops import hpu_mamba_mixer2 as mamba_mixer_module
+        from vllm_gaudi.v1.worker.mamba_dense_state import DenseStateTracker
+        self._mamba_mixer_module = mamba_mixer_module
+        self._mamba_dense = (mamba_mixer_module.DENSE_STATE and self.num_mamba_like_layers > 0
+                             and not self.use_prefix_caching and self.speculative_config is None)
+        self._dense_tracker = DenseStateTracker()
+        self._dense_idx_cpu = None  # [cache groups, padded batch] state slots of the dense rows
+        self._decode_state_idx_cpu = None  # the same for the decode batch being prepared
+        self._dense_mixers = None
+        self._dense_flush_fn = None
+        self._dense_stats = [0, 0, 0, 0]  # decode steps in mode 0/1/2, write-backs
+        self._dense_warm = False
+        if mamba_mixer_module.DENSE_STATE:
+            logger.info("Mamba dense decode state: %s (check mode: %s)", "ON" if self._mamba_dense else "OFF",
+                        mamba_mixer_module.DENSE_CHECK)
+
         if self.vllm_config.parallel_config.data_parallel_size > 1 and htorch.utils.internal.is_lazy(
         ) and not self.model_config.enforce_eager:
             from vllm import envs
@@ -1902,6 +1920,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # WA for chunked attention support
         self.model_has_chunked_attention = False
         self.is_causal = False
+
+    def _make_defragmenter(self) -> OnlineDefragmenter:
+        """Defragmenter of the attention KV caches (contiguous paged attention).
+
+        In Mamba hybrids only the attention layers have token-addressed K/V caches. The state tensors of
+        the Mamba layers are indexed by blocks of other cache groups and must be neither swapped nor
+        counted: passing them made the swap graphs gather block_size state rows per block (the
+        warmup ran out of memory) and mixed block ids of different groups in the bookkeeping.
+        """
+        if self.num_mamba_like_layers > 0:
+            if self.is_kimi_k3:
+                # upstream: defragmentation stays disabled for this hybrid (state tensors under virtual block
+                # splitting)
+                return OnlineDefragmenter(self.kv_caches, self.block_size, hybrid=True)
+            # Attention layers hold (key, value, key scales, value scales); Mamba layers hold their
+            # state tensors (conv, ssm), also as a tuple.
+            attn_caches = [cache for cache in self.kv_caches if isinstance(cache, tuple) and len(cache) == 4]
+            if attn_caches:
+                return OnlineDefragmenter(attn_caches, self.attn_block_size)
+        return OnlineDefragmenter(self.kv_caches, self.block_size)
 
     def _resolve_block(self, block_id):
         if not getattr(self, 'defragmenter', None):
@@ -4202,6 +4240,111 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             merge_contents(dummy_prefill_input_batches[0], *dummy_prefill_input_batches[1:])
         return all_batches[0], dummy_prefill_input_batches[0] if dummy_prefill_input_batches else None
 
+    # ------------------------------------------------------------------
+    # Dense Mamba decode state (VLLM_MAMBA_DENSE_STATE=1). The mixers keep the state rows of the decode
+    # batch in dense buffers between steps; here we decide per step whether those buffers are still
+    # valid (same requests on the same rows) and write them back to the state cache when not.
+    # ------------------------------------------------------------------
+    def _dense_mamba_mixers(self):
+        if self._dense_mixers is None:
+            from vllm_gaudi.ops.hpu_mamba_mixer2 import HPUMambaMixer2
+            self._dense_mixers = [(m, m.cache_group_idx_int) for m in self.get_model().modules()
+                                  if isinstance(m, HPUMambaMixer2)]
+        return self._dense_mixers
+
+    def _dense_scheduled_slots(self) -> dict[str, tuple[int, ...]]:
+        """State slots (one per cache group) of every request scheduled in this step."""
+        tables = [bt.get_cpu_tensor() for bt in self.input_batch.block_table.block_tables]
+        return {
+            req_id: tuple(int(t[i, 0]) for t in tables)
+            for req_id, i in self.input_batch.req_id_to_index.items()
+        }
+
+    def _dense_flush_impl(self, idx):
+        for mixer, group in self._dense_mamba_mixers():
+            sel = idx[group]
+            mixer.kv_cache[0].index_copy_(0, sel, mixer._dense_conv)
+            mixer.kv_cache[1].index_copy_(0, sel.long(), mixer._dense_ssm)
+
+    def _dense_flush(self, flush: list[bool]) -> None:
+        """Write the dense state rows marked in `flush` back to their cache slots (others go to the pad slot)."""
+        idx = self._dense_idx_cpu.clone()
+        keep = torch.zeros(idx.shape[1], dtype=torch.bool)
+        keep[:len(flush)] = torch.tensor(flush, dtype=torch.bool)
+        idx[:, ~keep] = self._MAMBA_PAD_BLOCK_ID
+        if self._dense_flush_fn is None:
+            compiled = (not is_fake_hpu() and not htorch.utils.internal.is_lazy()
+                        and not self.vllm_config.model_config.enforce_eager)
+            self._dense_flush_fn = self._compile(self._dense_flush_impl) if compiled else self._dense_flush_impl
+        self._dense_flush_fn(async_h2d_copy(idx, device=self.device))
+        self._dense_stats[3] += 1
+
+    def _dense_begin_step(self, pd_info, num_decodes: int, warmup_mode: bool) -> int:
+        """Pick the state mode of this step's decode pass (see hpu_mamba_mixer2.DENSE_STATE) and write
+        back the dense rows that survive a change of the decode batch. Runs before any forward pass."""
+        if not self._mamba_dense:
+            return 0
+        from vllm_gaudi.v1.worker.mamba_dense_state import MODE_CACHE, MODE_REFILL
+        if warmup_mode:
+            self._dense_tracker.reset()
+            self._dense_warm = False
+            return MODE_REFILL if num_decodes > 0 else MODE_CACHE
+        if not self._dense_warm:
+            # First step after warmup (compile-only: tensors made there hold no data).
+            self._dense_warm = True
+            for mixer, _ in self._dense_mamba_mixers():
+                mixer._dense_mismatch = torch.zeros((), dtype=torch.int32, device=self.device)
+                if self._mamba_mixer_module.GATED_NORM_CHECK:
+                    mixer.norm._check = torch.zeros(4, dtype=torch.int32, device=self.device)
+                if self._mamba_mixer_module.FP8_PROJ_MEASURE:
+                    mixer._proj_amax = torch.zeros(2, dtype=torch.float32, device=self.device)
+        row_slots, padded_bs = [], 0
+        if num_decodes > 0:
+            idx = self._decode_state_idx_cpu
+            row_slots, padded_bs = idx[:, :num_decodes].t().tolist(), idx.shape[1]
+        mode, flush = self._dense_tracker.begin_step(pd_info.decode_req_ids, row_slots, padded_bs,
+                                                     self._dense_scheduled_slots, pd_info.prompt_req_ids)
+        if flush is not None and any(flush):
+            self._dense_flush(flush)
+        return mode
+
+    def _dense_end_step(self, pd_info, num_decodes: int, mode: int) -> None:
+        """The decode pass of this step ran in dense mode 1 or 2: the dense buffers now hold its rows."""
+        idx = self._decode_state_idx_cpu
+        self._dense_idx_cpu = idx
+        self._dense_tracker.end_step(pd_info.decode_req_ids, idx[:, :num_decodes].t().tolist(), idx.shape[1])
+        stats = self._dense_stats
+        stats[mode] += 1
+        steps = stats[1] + stats[2]
+        if steps % 1000 == 0:
+            self._dense_tracker.prune(self.requests.keys())
+        check = self._mamba_mixer_module.DENSE_CHECK
+        # The check run must report within a quick benchmark (a few thousand decode steps).
+        norm_check = self._mamba_mixer_module.GATED_NORM_CHECK
+        proj_measure = self._mamba_mixer_module.FP8_PROJ_MEASURE
+        if proj_measure and steps % 500 == 0:
+            # FP8 Mamba projections, measure mode: input ranges of in_proj / out_proj per layer so far.
+            amax = torch.stack([m._proj_amax for m, _ in self._dense_mamba_mixers()]).cpu().tolist()
+            ranges = {m.prefix: {"in": a[0], "out": a[1]} for (m, _), a in zip(self._dense_mamba_mixers(), amax)}
+            import json
+            with open(self._mamba_mixer_module.FP8_PROJ_OUT, "w") as f:
+                json.dump(ranges, f, indent=1)
+            logger.info("FP8 Mamba projections: input ranges after %d decode steps written to %s (in %.1f..%.1f, out %.1f..%.1f)",
+                        steps, self._mamba_mixer_module.FP8_PROJ_OUT, min(a[0] for a in amax), max(a[0] for a in amax),
+                        min(a[1] for a in amax), max(a[1] for a in amax))
+        if steps % (500 if check or norm_check else 5000) == 0:
+            msg = f"Mamba dense state: decode steps refill/dense {stats[1]}/{stats[2]}, write-backs {stats[3]}"
+            if norm_check:
+                counts = torch.stack([m.norm._check for m, _ in self._dense_mamba_mixers()]).sum(0).tolist()
+                # counts[0] and counts[3] (any difference) are not a measure of agreement: the fuser rounds
+                # the in-graph copy of the reference formula differently from the reference path itself.
+                msg += (f"; gated norm kernel vs in-graph reference: {counts[1]} elements differ by more than"
+                        f" 2% or are NaN, in {counts[2]} rows")
+            if check:
+                bad = torch.stack([m._dense_mismatch for m, _ in self._dense_mamba_mixers()]).sum().item()
+                msg += f", MISMATCHING ROWS (dense vs cache) {bad}"
+            logger.info(msg)
+
     def _create_decode_input_data(self,
                                   num_decodes,
                                   num_scheduled_tokens,
@@ -4512,6 +4655,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             load_indices_tensor = async_h2d_copy(load_state_indices_cpu, device=self.device)
             store_indices_tensor = async_h2d_copy(store_state_indices_cpu, device=self.device)
             query_start_loc_p = async_h2d_copy(query_start_loc_p_cpu, dtype=torch.int32)
+            self._decode_state_idx_cpu = store_state_indices_cpu
 
             mamba_spec_load_indices = mamba_spec_store_indices = mamba_spec_conv_offsets = None
             if self._mamba_spec_decode:
@@ -5391,13 +5535,31 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 and not warmup_mode):
             return
 
-        new = {req.req_id: flatten(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
-        #TODO: Add support for preempted blocks
+        if self.num_mamba_like_layers > 0:
+            # Only the blocks of the attention cache group are KV blocks (see _make_defragmenter).
+            attn_gid = self._get_attention_group_id_for_hybrid()
+
+            def kv_blocks(block_ids):
+                return list(block_ids[attn_gid])
+        else:
+            kv_blocks = flatten
+        new = {req.req_id: kv_blocks(req.block_ids) for req in scheduler_output.scheduled_new_reqs if req.block_ids}
+        cached_reqs = scheduler_output.scheduled_cached_reqs
         cached = {
-            req_id: flatten(new_block_ids)
-            for req_id, new_block_ids in zip(scheduler_output.scheduled_cached_reqs.req_ids,
-                                             scheduler_output.scheduled_cached_reqs.new_block_ids) if new_block_ids
+            req_id: kv_blocks(new_block_ids)
+            for req_id, new_block_ids in zip(cached_reqs.req_ids, cached_reqs.new_block_ids) if new_block_ids
         }
+        # Preemption: the scheduler returns the blocks of a preempted request to the pool, and the request
+        # later resumes with a complete new block list. Drop its blocks from the bookkeeping when it is
+        # preempted (and again when it resumes, for schedulers that do not report preemptions), otherwise
+        # they stay counted as used until the request finishes and keep the used range (and with it the
+        # contiguous PA bucket) larger than needed.
+        # Granite 4.0-H POC: behind VLLM_DEFRAG_HANDLE_PREEMPTION=1.
+        if os.environ.get("VLLM_DEFRAG_HANDLE_PREEMPTION", "0") == "1":
+            dropped = set(getattr(scheduler_output, "preempted_req_ids", None) or ())
+            dropped.update(req_id for req_id in getattr(cached_reqs, "resumed_req_ids", ()) if req_id in cached)
+            if dropped:
+                self.defragmenter.update_state({}, sorted(dropped))
         self.defragmenter.update_state(new | cached, scheduler_output.finished_req_ids)
         self.defragmenter.defragment()
 
@@ -5654,6 +5816,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         with self.profiler.record_event('internal', 'prepare_input_tensors'):
             prefill_input_data, decode_input_data = self._prepare_inputs(scheduler_output, num_prefills, num_decodes,
                                                                          warmup_mode)
+        dense_mode = self._dense_begin_step(pd_info, num_decodes, warmup_mode)
         prefill_data, \
             dummy_prefill_input_data_batches_across_dp = prefill_input_data
         num_pad_prefill_batch_across_dp = \
@@ -5823,6 +5986,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self.event_start = self.profiler.get_timestamp_us()
             self.profiler.start("internal", "decode")
             htorch.core.mark_step()
+            self._mamba_mixer_module.set_dense_state_mode(dense_mode)
             non_flattened_hidden_states, aux_hidden_states, \
                 sample_hidden_states, logits_device = \
                     self._execute_model_generic(
@@ -5835,6 +5999,26 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 lora_mask,
                 warmup_mode=warmup_mode)
             htorch.core.mark_step()
+            if dense_mode:
+                if warmup_mode:
+                    # Compile the dense-buffer variant of the decode graphs of this batch size and the
+                    # write-back graph too; nothing learned in warmup may survive it.
+                    self._mamba_mixer_module.set_dense_state_mode(2)
+                    self._execute_model_generic(decode_data.token_ids,
+                                                decode_data.position_ids,
+                                                decode_data.attn_metadata,
+                                                decode_data.logits_indices,
+                                                self.kv_caches,
+                                                lora_logits_mask,
+                                                lora_mask,
+                                                warmup_mode=warmup_mode)
+                    htorch.core.mark_step()
+                    self._dense_idx_cpu = self._decode_state_idx_cpu
+                    self._dense_flush([True] * num_decodes)
+                    self._dense_tracker.reset()
+                else:
+                    self._dense_end_step(pd_info, num_decodes, dense_mode)
+                self._mamba_mixer_module.set_dense_state_mode(0)
 
             if self.use_structured_output and decode_data.spec_decode_metadata is None:
                 logits_decode.append(logits_device[:num_decodes])
@@ -6284,6 +6468,12 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                     htorch.core.mark_step()
                 if not disable_mark_scales_as_const:
                     htcore.hpu_initialize(self.model, mark_only_scales_as_const=True)
+                # Granite 4.0-H POC, FP8 (VLLM_GRANITE_FP8_MOE_STACKED): MoE ops with a handful of graph
+                # inputs instead of 5 * E + 1, see granite_fp8_moe.py.
+                from vllm_gaudi.ops import granite_fp8_moe
+                if granite_fp8_moe.ENABLED and config.quantize and not is_fake_hpu():
+                    granite_fp8_moe.install(self.model)
+                    htorch.core.mark_step()
             self.inc_initialized_successfully = True
             self.model_memory_usage = m_inc.consumed_device_memory
             logger.info("Preparing model with INC took %.4f GB", self.model_memory_usage / float(2**30))
@@ -6380,6 +6570,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
                 self._compile_methods()
                 self.regional_compilation_layers_list = [RMSNorm, VocabParallelEmbedding]
                 self._regional_compilation(self.model)
+                self._maybe_group_decode_layers()
                 # Run the logits-processor stage eagerly: it reads the growing
                 # output_token_ids lists, which otherwise recompile the sampler
                 # every decode step once penalties are active. Needs
@@ -6424,6 +6615,17 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             self._compile_region(layers, name, layer)
         if isinstance(getattr(drafter.model, "embed_tokens", None), VocabParallelEmbedding):
             self._compile_region(drafter.model, "embed_tokens", drafter.model.embed_tokens)
+
+    def _maybe_group_decode_layers(self):
+        """Granite 4.0-H POC: VLLM_GRANITE_DECODE_GROUP=k runs up to k consecutive Mamba decoder layers
+        as one graph in decode (k < 0: whole runs between the attention layers)."""
+        group_size = int(os.environ.get("VLLM_GRANITE_DECODE_GROUP", "0"))
+        inner = getattr(self.get_model(), "model", None)
+        if group_size in (0, 1) or type(inner).__name__ != "GraniteMoeHybridModel":
+            return
+        from vllm_gaudi.ops.granite_decode_groups import install_decode_groups
+        sizes = install_decode_groups(inner, group_size, self._compile)
+        logger.info("Decode runs through %s compiled regions of %s decoder layers", len(sizes), sizes)
 
     def _compile_methods(self):
         """
@@ -7774,9 +7976,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
             )
 
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches,
-                                                   self.block_size,
-                                                   hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
+            self.defragmenter = self._make_defragmenter()
         # Profiling
         prompt_profile_cfg, decode_profile_cfg = self._read_profiling_cfg()
         if prompt_profile_cfg or decode_profile_cfg:
@@ -7879,9 +8079,7 @@ class HPUModelRunner(HpuKVConnectorModelRunnerMixin):
         # reusing defragmenter used in warmup causes accuracy drops, which is why we re-create
         # and re-initialize it.
         if not self.is_pooling_model:
-            self.defragmenter = OnlineDefragmenter(self.kv_caches,
-                                                   self.block_size,
-                                                   hybrid=self.is_kimi_k3 and self.num_mamba_like_layers > 0)
+            self.defragmenter = self._make_defragmenter()
 
     def shutdown_inc(self, suppress=suppress, finalize_calibration=finalize_calibration):
         global shutdown_inc_called
